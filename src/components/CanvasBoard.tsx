@@ -148,6 +148,16 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+const MIN_ZOOM = 0.25; // 25% minimum zoom-out to prevent massive world-spanning structures
+const MAX_ZOOM = 6; // 600% maximum zoom-in for crisp detail without instability
+const MAX_SHAPE_SPAN = 2000; // Max width/height of a single shape in world pixels
+const MAX_STROKE_POINTS = 1500; // Max points in a single freehand stroke
+
+const clampShapeEndPoint = (start: Point, end: Point): Point => ({
+  x: Math.max(start.x - MAX_SHAPE_SPAN, Math.min(start.x + MAX_SHAPE_SPAN, end.x)),
+  y: Math.max(start.y - MAX_SHAPE_SPAN, Math.min(start.y + MAX_SHAPE_SPAN, end.y)),
+});
+
 interface CanvasBoardProps {
   onBackToLanding?: () => void;
   onOpenBlog?: (tab?: 'story' | 'guide') => void;
@@ -234,7 +244,12 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
   // -----------------------------------------------------------
   // Coordinates HUD & Teleport (Top-Left)
   // -----------------------------------------------------------
-  const [cursorWorldPos, setCursorWorldPos] = useState<Point>({ x: 0, y: 0 });
+  const cursorWorldPosRef = useRef<Point>({ x: 0, y: 0 });
+  const cursorXElRef = useRef<HTMLElement | null>(null);
+  const cursorYElRef = useRef<HTMLElement | null>(null);
+  const renderRafRef = useRef<number | null>(null);
+  const shapePreviewPointRef = useRef<Point | null>(null);
+  const [isClearConfirmOpen, setIsClearConfirmOpen] = useState(false);
   const [isTeleportOpen, setIsTeleportOpen] = useState(false);
   const [teleportX, setTeleportX] = useState<string>('0');
   const [teleportY, setTeleportY] = useState<string>('0');
@@ -560,6 +575,9 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    const currentPan = panOffsetRef.current;
+    const currentZoom = zoomRef.current;
+
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
@@ -569,78 +587,173 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
     ctx.fillStyle = isLight ? '#f8fafc' : '#07090e';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Infinite Dot Matrix Grid with continuous modulo
-    const gridSize = 36 * zoom;
-    const offsetX = ((panOffset.x % gridSize) + gridSize) % gridSize;
-    const offsetY = ((panOffset.y % gridSize) + gridSize) % gridSize;
+    // Adaptive Infinite Dot Matrix Grid (keeps screen-space spacing >= 28px at all zoom levels)
+    const baseGrid = 36 * currentZoom;
+    let gridSize = baseGrid;
+    if (gridSize < 28) {
+      const power = Math.ceil(Math.log2(28 / Math.max(gridSize, 0.00001)));
+      gridSize = baseGrid * Math.pow(2, power);
+    } else if (gridSize > 112) {
+      const power = Math.floor(Math.log2(gridSize / 56));
+      gridSize = baseGrid / Math.pow(2, power);
+    }
+    const offsetX = ((currentPan.x % gridSize) + gridSize) % gridSize;
+    const offsetY = ((currentPan.y % gridSize) + gridSize) % gridSize;
+    const dotSize = Math.max(1.5, Math.min(currentZoom, 1.5) * 2);
+    const halfDot = dotSize / 2;
 
-    ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.12)' : 'rgba(255, 255, 255, 0.12)';
-    for (let x = offsetX - gridSize; x < canvas.width + gridSize; x += gridSize) {
-      for (let y = offsetY - gridSize; y < canvas.height + gridSize; y += gridSize) {
-        ctx.beginPath();
-        ctx.arc(x, y, 1.2 * Math.min(zoom, 1.5), 0, Math.PI * 2);
-        ctx.fill();
+    ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.14)' : 'rgba(255, 255, 255, 0.13)';
+    for (let x = offsetX; x < canvas.width + gridSize; x += gridSize) {
+      for (let y = offsetY; y < canvas.height + gridSize; y += gridSize) {
+        ctx.fillRect(x - halfDot, y - halfDot, dotSize, dotSize);
       }
     }
 
-    // World Origin (0,0) Subtle Axis Lines
-    const origin = worldToScreen(0, 0);
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.2)';
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(origin.x, 0);
-    ctx.lineTo(origin.x, canvas.height);
-    ctx.moveTo(0, origin.y);
-    ctx.lineTo(canvas.width, origin.y);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    // World Origin (0,0) Subtle Axis Lines (only draw visible axes)
+    const originX = currentPan.x;
+    const originY = currentPan.y;
+    const drawVAxis = originX >= -2 && originX <= canvas.width + 2;
+    const drawHAxis = originY >= -2 && originY <= canvas.height + 2;
+    if (drawVAxis || drawHAxis) {
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.2)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      if (drawVAxis) {
+        ctx.moveTo(originX, 0);
+        ctx.lineTo(originX, canvas.height);
+      }
+      if (drawHAxis) {
+        ctx.moveTo(0, originY);
+        ctx.lineTo(canvas.width, originY);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Compute visible world viewport bounds for fast culling
+    const viewMargin = 120 / currentZoom;
+    const viewMinX = -currentPan.x / currentZoom - viewMargin;
+    const viewMinY = -currentPan.y / currentZoom - viewMargin;
+    const viewMaxX = (canvas.width - currentPan.x) / currentZoom + viewMargin;
+    const viewMaxY = (canvas.height - currentPan.y) / currentZoom + viewMargin;
 
     // Transform Context for World Elements
     ctx.save();
-    ctx.translate(panOffset.x, panOffset.y);
-    ctx.scale(zoom, zoom);
+    ctx.translate(currentPan.x, currentPan.y);
+    ctx.scale(currentZoom, currentZoom);
 
     // ---------------------------------------------------------
     // Centerpiece Sanctuary Emblem at Origin (0,0) (Protected)
     // ---------------------------------------------------------
     const SANCTUARY_RADIUS = 280;
+    const sanctuaryVisible =
+      viewMaxX >= -(SANCTUARY_RADIUS + 24) &&
+      viewMinX <= SANCTUARY_RADIUS + 24 &&
+      viewMaxY >= -(SANCTUARY_RADIUS + 24) &&
+      viewMinY <= SANCTUARY_RADIUS + 24;
 
-    ctx.save();
-    // 1. Dark circular base matching emblem background
-    ctx.beginPath();
-    ctx.arc(0, 0, SANCTUARY_RADIUS, 0, Math.PI * 2);
-    ctx.fillStyle = '#080c14';
-    ctx.fill();
-
-    // 2. Neon cyan/indigo glowing border halo
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
-    ctx.stroke();
-
-    // 3. Outer subtle dashed orbit ring
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(168, 85, 247, 0.4)';
-    ctx.setLineDash([8, 8]);
-    ctx.beginPath();
-    ctx.arc(0, 0, SANCTUARY_RADIUS + 16, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // 4. Draw clipped emblem image inside the sanctuary circle
-    if (centerLogoRef.current && centerLogoRef.current.complete) {
+    if (sanctuaryVisible) {
       ctx.save();
+      // 1. Dark circular base matching emblem background
       ctx.beginPath();
-      ctx.arc(0, 0, SANCTUARY_RADIUS - 2, 0, Math.PI * 2);
-      ctx.clip();
-      const diameter = (SANCTUARY_RADIUS - 2) * 2;
-      ctx.drawImage(centerLogoRef.current, -diameter / 2, -diameter / 2, diameter, diameter);
+      ctx.arc(0, 0, SANCTUARY_RADIUS, 0, Math.PI * 2);
+      ctx.fillStyle = '#080c14';
+      ctx.fill();
+
+      // 2. Neon cyan/indigo glowing border halo
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+      ctx.stroke();
+
+      // 3. Outer subtle dashed orbit ring (skip dash at extreme zoom-out)
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(168, 85, 247, 0.4)';
+      if (SANCTUARY_RADIUS * currentZoom > 24 && SANCTUARY_RADIUS * currentZoom < 4000) {
+        ctx.setLineDash([8, 8]);
+      }
+      ctx.beginPath();
+      ctx.arc(0, 0, SANCTUARY_RADIUS + 16, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 4. Draw clipped emblem image inside the sanctuary circle
+      if (
+        centerLogoRef.current &&
+        centerLogoRef.current.complete &&
+        centerLogoRef.current.naturalWidth > 0
+      ) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(0, 0, SANCTUARY_RADIUS - 2, 0, Math.PI * 2);
+        ctx.clip();
+        const diameter = (SANCTUARY_RADIUS - 2) * 2;
+        ctx.drawImage(centerLogoRef.current, -diameter / 2, -diameter / 2, diameter, diameter);
+        ctx.restore();
+      }
       ctx.restore();
     }
-    ctx.restore();
 
-    // Draw All Elements
+    // Draw Visible Elements Only (viewport culling + point decimation + huge-shape clamping)
+    const minStrokeDistSq = Math.pow(1.2 / currentZoom, 2);
+
     elementsRef.current.forEach((el) => {
+      // Quick viewport bounds check per element type
+      if (el.type === 'stroke' && el.points && el.points.length > 0) {
+        const pad = (el.strokeWidth || 4) + 8;
+        let minX = el.points[0].x;
+        let maxX = el.points[0].x;
+        let minY = el.points[0].y;
+        let maxY = el.points[0].y;
+        for (let i = 1; i < el.points.length; i++) {
+          const p = el.points[i];
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        if (maxX + pad < viewMinX || minX - pad > viewMaxX || maxY + pad < viewMinY || minY - pad > viewMaxY) {
+          return;
+        }
+      } else if (
+        el.type === 'shape' &&
+        el.startX !== undefined &&
+        el.startY !== undefined &&
+        el.endX !== undefined &&
+        el.endY !== undefined
+      ) {
+        const pad = (el.strokeWidth || 4) + 20;
+        const minX = Math.min(el.startX, el.endX) - pad;
+        const maxX = Math.max(el.startX, el.endX) + pad;
+        const minY = Math.min(el.startY, el.endY) - pad;
+        const maxY = Math.max(el.startY, el.endY) + pad;
+        if (maxX < viewMinX || minX > viewMaxX || maxY < viewMinY || minY > viewMaxY) {
+          return;
+        }
+      } else if (el.type === 'image' && el.x !== undefined && el.y !== undefined) {
+        const w = el.width || 240;
+        const h = el.height || 180;
+        if (el.x + w < viewMinX || el.x > viewMaxX || el.y + h < viewMinY || el.y > viewMaxY) {
+          return;
+        }
+      } else if (el.type === 'audio' && el.x !== undefined && el.y !== undefined) {
+        if (el.x + 180 < viewMinX || el.x > viewMaxX || el.y + 48 < viewMinY || el.y > viewMaxY) {
+          return;
+        }
+      } else if (el.type === 'text' && el.x !== undefined && el.y !== undefined) {
+        const estW = (el.text?.length || 1) * (el.fontSize || 18) * 0.7 + 40;
+        const estH = (el.fontSize || 18) + 40;
+        if (el.x + estW < viewMinX || el.x > viewMaxX || el.y + estH < viewMinY || el.y > viewMaxY) {
+          return;
+        }
+      } else if (el.type === 'game' && el.x !== undefined && el.y !== undefined) {
+        const gw = el.width || 420;
+        const gh = el.height || 460;
+        if (el.x + gw < viewMinX || el.x > viewMaxX || el.y + gh < viewMinY || el.y > viewMaxY) {
+          return;
+        }
+      }
+
       ctx.save();
       ctx.strokeStyle = el.color || '#38bdf8';
       ctx.fillStyle = el.fillColor || el.color || '#38bdf8';
@@ -648,12 +761,21 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
 
-      // 1. Freehand Stroke
+      // 1. Freehand Stroke (with screen-space point decimation for smoothness)
       if (el.type === 'stroke' && el.points && el.points.length > 0) {
         ctx.beginPath();
-        ctx.moveTo(el.points[0].x, el.points[0].y);
+        let lastX = el.points[0].x;
+        let lastY = el.points[0].y;
+        ctx.moveTo(lastX, lastY);
         for (let i = 1; i < el.points.length; i++) {
-          ctx.lineTo(el.points[i].x, el.points[i].y);
+          const pt = el.points[i];
+          const dx = pt.x - lastX;
+          const dy = pt.y - lastY;
+          if (i === el.points.length - 1 || dx * dx + dy * dy >= minStrokeDistSq) {
+            ctx.lineTo(pt.x, pt.y);
+            lastX = pt.x;
+            lastY = pt.y;
+          }
         }
         ctx.stroke();
       }
@@ -676,8 +798,37 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
           const y = Math.min(sy, ey);
           const w = Math.abs(ex - sx);
           const h = Math.abs(ey - sy);
-          if (el.isFilled) ctx.fillRect(x, y, w, h);
-          ctx.strokeRect(x, y, w, h);
+          // Clamp gigantic rectangles to visible viewport so Canvas2D never stalls
+          const cx = Math.max(x, viewMinX);
+          const cy = Math.max(y, viewMinY);
+          const cr = Math.min(x + w, viewMaxX);
+          const cb = Math.min(y + h, viewMaxY);
+          if (el.isFilled && cr > cx && cb > cy) {
+            ctx.fillRect(cx, cy, cr - cx, cb - cy);
+          }
+          if (w * currentZoom > 25000 || h * currentZoom > 25000) {
+            // Draw only the visible edges of huge rectangles
+            ctx.beginPath();
+            if (y >= viewMinY && y <= viewMaxY) {
+              ctx.moveTo(cx, y);
+              ctx.lineTo(cr, y);
+            }
+            if (y + h >= viewMinY && y + h <= viewMaxY) {
+              ctx.moveTo(cx, y + h);
+              ctx.lineTo(cr, y + h);
+            }
+            if (x >= viewMinX && x <= viewMaxX) {
+              ctx.moveTo(x, cy);
+              ctx.lineTo(x, cb);
+            }
+            if (x + w >= viewMinX && x + w <= viewMaxX) {
+              ctx.moveTo(x + w, cy);
+              ctx.lineTo(x + w, cb);
+            }
+            ctx.stroke();
+          } else {
+            ctx.strokeRect(x, y, w, h);
+          }
         } else if (el.shapeType === 'circle') {
           const rx = Math.abs(ex - sx) / 2;
           const ry = Math.abs(ey - sy) / 2;
@@ -695,7 +846,7 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
           ctx.lineTo(ex, ey);
           ctx.stroke();
           const angle = Math.atan2(ey - sy, ex - sx);
-          const headlen = 16 / zoom;
+          const headlen = 16 / currentZoom;
           ctx.beginPath();
           ctx.moveTo(ex, ey);
           ctx.lineTo(ex - headlen * Math.cos(angle - Math.PI / 6), ey - headlen * Math.sin(angle - Math.PI / 6));
@@ -733,18 +884,47 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
         let img = imageCache.current.get(el.src);
         if (!img) {
           img = new Image();
-          img.src = el.src;
           img.onload = () => renderCanvas();
+          img.onerror = () => renderCanvas();
+          img.src = el.src;
           imageCache.current.set(el.src, img);
         }
-        if (img.complete) {
-          const w = el.width || 240;
-          const h = el.height || 180;
-          ctx.drawImage(img, el.x, el.y, w, h);
-          // Sleek neon border around photo
-          ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
-          ctx.lineWidth = 2;
+        const w = el.width || 240;
+        const h = el.height || 180;
+        if (img.complete && img.naturalWidth > 0) {
+          try {
+            ctx.drawImage(img, el.x, el.y, w, h);
+            // Sleek neon border around photo
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(el.x, el.y, w, h);
+          } catch {
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.75)';
+            ctx.fillRect(el.x, el.y, w, h);
+            ctx.strokeStyle = 'rgba(248, 113, 113, 0.5)';
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([6, 4]);
+            ctx.strokeRect(el.x, el.y, w, h);
+            ctx.setLineDash([]);
+            ctx.fillStyle = 'rgba(248, 250, 252, 0.7)';
+            ctx.font = '500 13px -apple-system, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('Image unavailable', el.x + w / 2, el.y + h / 2);
+          }
+        } else if (img.complete && img.naturalWidth === 0) {
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.75)';
+          ctx.fillRect(el.x, el.y, w, h);
+          ctx.strokeStyle = 'rgba(248, 113, 113, 0.5)';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([6, 4]);
           ctx.strokeRect(el.x, el.y, w, h);
+          ctx.setLineDash([]);
+          ctx.fillStyle = 'rgba(248, 250, 252, 0.7)';
+          ctx.font = '500 13px -apple-system, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('Image unavailable', el.x + w / 2, el.y + h / 2);
         }
       }
       // 4. Text Card Pin
@@ -816,7 +996,7 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
           ctx,
           el,
           isLight,
-          zoom,
+          currentZoom,
           hoveredGameTargetRef.current,
           myClientIdRef.current || socket.id || ''
         );
@@ -825,8 +1005,65 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
       ctx.restore();
     });
 
+    // Draw active shape preview inside the same rAF frame (never freezes on huge shapes)
+    if (isInteracting.current && activeTool === 'shape' && shapePreviewPointRef.current) {
+      const sx = startPoint.current.x;
+      const sy = startPoint.current.y;
+      const ex = shapePreviewPointRef.current.x;
+      const ey = shapePreviewPointRef.current.y;
+      const screenSpan = (Math.abs(ex - sx) + Math.abs(ey - sy)) * currentZoom;
+
+      ctx.save();
+      ctx.strokeStyle = currentColor;
+      ctx.fillStyle = isFillActive ? hexToRgba(currentColor, fillOpacity) : 'transparent';
+      ctx.lineWidth = strokeWidth;
+      if (screenSpan < 6000) {
+        ctx.setLineDash([4, 4]);
+      }
+
+      if (selectedShape === 'rect') {
+        const x = Math.min(sx, ex);
+        const y = Math.min(sy, ey);
+        const w = Math.abs(ex - sx);
+        const h = Math.abs(ey - sy);
+        if (isFillActive) ctx.fillRect(x, y, w, h);
+        ctx.strokeRect(x, y, w, h);
+      } else if (selectedShape === 'circle') {
+        const rx = Math.abs(ex - sx) / 2;
+        const ry = Math.abs(ey - sy) / 2;
+        const cx = Math.min(sx, ex) + rx;
+        const cy = Math.min(sy, ey) + ry;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+        if (isFillActive) ctx.fill();
+        ctx.stroke();
+      } else if (selectedShape === 'line' || selectedShape === 'arrow') {
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     ctx.restore();
-  }, [panOffset, zoom, worldToScreen, playingAudioId, theme]);
+  }, [playingAudioId, theme, activeTool, currentColor, isFillActive, fillOpacity, strokeWidth, selectedShape]);
+
+  const scheduleRender = useCallback(() => {
+    if (renderRafRef.current !== null) return;
+    renderRafRef.current = requestAnimationFrame(() => {
+      renderRafRef.current = null;
+      renderCanvas();
+    });
+  }, [renderCanvas]);
+
+  useEffect(() => {
+    return () => {
+      if (renderRafRef.current !== null) {
+        cancelAnimationFrame(renderRafRef.current);
+      }
+    };
+  }, []);
 
   // Resize handler
   useEffect(() => {
@@ -834,16 +1071,18 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
       if (!canvasRef.current) return;
       canvasRef.current.width = window.innerWidth;
       canvasRef.current.height = window.innerHeight;
-      renderCanvas();
+      scheduleRender();
     };
     handleResize();
     window.addEventListener('resize', handleResize);
     return () => window.removeEventListener('resize', handleResize);
-  }, [renderCanvas]);
+  }, [scheduleRender]);
 
   useEffect(() => {
-    renderCanvas();
-  }, [elements, panOffset, zoom, renderCanvas]);
+    panOffsetRef.current = panOffset;
+    zoomRef.current = zoom;
+    scheduleRender();
+  }, [elements, panOffset, zoom, scheduleRender]);
 
   // -----------------------------------------------------------
   // Rocket Mode Infinite Click-to-Fly Propulsion Loop
@@ -973,6 +1212,10 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
 
     const onCanvasCleared = () => {
       setElements([]);
+      elementsRef.current = [];
+      currentStroke.current = [];
+      imageCache.current.clear();
+      scheduleRender();
     };
 
     socket.on('connect', onConnect);
@@ -1322,7 +1565,7 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
 
       if (pinchStartDist.current && pinchStartDist.current > 0) {
         const scaleChange = currentDist / pinchStartDist.current;
-        const newZoom = Math.min(Math.max(pinchStartZoom.current * scaleChange, 0.0001), 50);
+        const newZoom = Math.min(Math.max(pinchStartZoom.current * scaleChange, MIN_ZOOM), MAX_ZOOM);
 
         // Adjust pan offset centered around the midpoint between fingers
         const startCenter = pinchStartCenter.current;
@@ -1334,8 +1577,11 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
         const newPanX = currentCenter.x - (startCenter.x - startPan.x) * (newZoom / pinchStartZoom.current) + panShiftX;
         const newPanY = currentCenter.y - (startCenter.y - startPan.y) * (newZoom / pinchStartZoom.current) + panShiftY;
 
+        zoomRef.current = newZoom;
+        panOffsetRef.current = { x: newPanX, y: newPanY };
         setZoom(newZoom);
         setPanOffset({ x: newPanX, y: newPanY });
+        scheduleRender();
       }
       return;
     }
@@ -1345,7 +1591,9 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
       setMousePos({ x: e.clientX, y: e.clientY });
     }
     const worldPoint = screenToWorld(e.clientX, e.clientY);
-    setCursorWorldPos(worldPoint);
+    cursorWorldPosRef.current = worldPoint;
+    if (cursorXElRef.current) cursorXElRef.current.textContent = String(Math.round(worldPoint.x));
+    if (cursorYElRef.current) cursorYElRef.current.textContent = String(Math.round(worldPoint.y));
 
     // Update game hover target for live preview line/cell
     if (!isInteracting.current && !pendingPlacement) {
@@ -1365,13 +1613,19 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
     if (!isInteracting.current) return;
 
     if (activeTool === 'pan' || (!activeTool && !isRocketMode)) {
-      setPanOffset((prev) => ({
-        x: prev.x + e.movementX,
-        y: prev.y + e.movementY,
-      }));
+      const nextPan = {
+        x: panOffsetRef.current.x + e.movementX,
+        y: panOffsetRef.current.y + e.movementY,
+      };
+      panOffsetRef.current = nextPan;
+      scheduleRender();
+      setPanOffset(nextPan);
     } else if (activeTool === 'pen') {
       // Prevent drawing into the protected origin sanctuary
       if (Math.hypot(worldPoint.x, worldPoint.y) <= 280) {
+        return;
+      }
+      if (currentStroke.current.length >= MAX_STROKE_POINTS) {
         return;
       }
       currentStroke.current.push(worldPoint);
@@ -1382,8 +1636,8 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.save();
-          ctx.translate(panOffset.x, panOffset.y);
-          ctx.scale(zoom, zoom);
+          ctx.translate(panOffsetRef.current.x, panOffsetRef.current.y);
+          ctx.scale(zoomRef.current, zoomRef.current);
           ctx.strokeStyle = currentColor;
           ctx.lineWidth = strokeWidth;
           ctx.lineCap = 'round';
@@ -1402,49 +1656,8 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
     } else if (activeTool === 'eraser') {
       eraseAtPoint(worldPoint);
     } else if (activeTool === 'shape') {
-      renderCanvas();
-      const canvas = canvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.save();
-          ctx.translate(panOffset.x, panOffset.y);
-          ctx.scale(zoom, zoom);
-          ctx.strokeStyle = currentColor;
-          ctx.fillStyle = isFillActive ? hexToRgba(currentColor, fillOpacity) : 'transparent';
-          ctx.lineWidth = strokeWidth;
-          ctx.setLineDash([4, 4]);
-
-          const sx = startPoint.current.x;
-          const sy = startPoint.current.y;
-          const ex = worldPoint.x;
-          const ey = worldPoint.y;
-
-          if (selectedShape === 'rect') {
-            const x = Math.min(sx, ex);
-            const y = Math.min(sy, ey);
-            const w = Math.abs(ex - sx);
-            const h = Math.abs(ey - sy);
-            if (isFillActive) ctx.fillRect(x, y, w, h);
-            ctx.strokeRect(x, y, w, h);
-          } else if (selectedShape === 'circle') {
-            const rx = Math.abs(ex - sx) / 2;
-            const ry = Math.abs(ey - sy) / 2;
-            const cx = Math.min(sx, ex) + rx;
-            const cy = Math.min(sy, ey) + ry;
-            ctx.beginPath();
-            ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-            if (isFillActive) ctx.fill();
-            ctx.stroke();
-          } else if (selectedShape === 'line' || selectedShape === 'arrow') {
-            ctx.beginPath();
-            ctx.moveTo(sx, sy);
-            ctx.lineTo(ex, ey);
-            ctx.stroke();
-          }
-          ctx.restore();
-        }
-      }
+      shapePreviewPointRef.current = clampShapeEndPoint(startPoint.current, worldPoint);
+      scheduleRender();
     }
   };
 
@@ -1478,14 +1691,16 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
       socket.emit('element:add', newStroke);
       currentStroke.current = [];
     } else if (activeTool === 'shape') {
+      shapePreviewPointRef.current = null;
+      const clampedEnd = clampShapeEndPoint(startPoint.current, worldPoint);
       // Prevent committing shapes overlapping the protected origin sanctuary
       if (
         Math.hypot(startPoint.current.x, startPoint.current.y) <= 280 ||
-        Math.hypot(worldPoint.x, worldPoint.y) <= 280
+        Math.hypot(clampedEnd.x, clampedEnd.y) <= 280
       ) {
         setSanctuaryAlert(true);
         setTimeout(() => setSanctuaryAlert(false), 3500);
-        renderCanvas();
+        scheduleRender();
         return;
       }
 
@@ -1496,8 +1711,8 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
         shapeType: selectedShape,
         startX: startPoint.current.x,
         startY: startPoint.current.y,
-        endX: worldPoint.x,
-        endY: worldPoint.y,
+        endX: clampedEnd.x,
+        endY: clampedEnd.y,
         color: currentColor,
         fillColor: isFillActive ? computedFill : undefined,
         fillOpacity: fillOpacity,
@@ -1506,22 +1721,41 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
       };
       setElements((prev) => [...prev, newShape]);
       socket.emit('element:add', newShape);
-      renderCanvas();
+      scheduleRender();
     }
+  };
+
+  const handleClearCanvas = () => {
+    setElements([]);
+    elementsRef.current = [];
+    currentStroke.current = [];
+    shapePreviewPointRef.current = null;
+    imageCache.current.clear();
+    setIsClearConfirmOpen(false);
+    if (socket.connected) {
+      socket.emit('canvas:clear');
+    }
+    scheduleRender();
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
+    const currentZoom = zoomRef.current;
+    const currentPan = panOffsetRef.current;
     const zoomFactor = e.deltaY < 0 ? 1.08 : 0.92;
-    // Infinite zoom horizon (zoom out down to 0.0001 for whole universes, zoom in up to 50x)
-    const newZoom = Math.min(Math.max(zoom * zoomFactor, 0.0001), 50);
+    const newZoom = Math.min(Math.max(currentZoom * zoomFactor, MIN_ZOOM), MAX_ZOOM);
+
+    if (newZoom === currentZoom) return;
 
     const mouseX = e.clientX;
     const mouseY = e.clientY;
 
-    const newPanX = mouseX - (mouseX - panOffset.x) * (newZoom / zoom);
-    const newPanY = mouseY - (mouseY - panOffset.y) * (newZoom / zoom);
+    const newPanX = mouseX - (mouseX - currentPan.x) * (newZoom / currentZoom);
+    const newPanY = mouseY - (mouseY - currentPan.y) * (newZoom / currentZoom);
 
+    zoomRef.current = newZoom;
+    panOffsetRef.current = { x: newPanX, y: newPanY };
+    scheduleRender();
     setZoom(newZoom);
     setPanOffset({ x: newPanX, y: newPanY });
   };
@@ -1757,10 +1991,10 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
           <MapPin style={{ width: 16, height: 16, color: '#38bdf8' }} />
           <div style={{ fontFamily: 'monospace', fontSize: 12, display: 'flex', alignItems: 'center', gap: 12 }}>
             <span style={{ color: '#94a3b8' }}>
-              X: <strong style={{ color: '#f8fafc' }}>{Math.round(cursorWorldPos.x)}</strong>
+              X: <strong ref={cursorXElRef} style={{ color: '#f8fafc' }}>0</strong>
             </span>
             <span style={{ color: '#94a3b8' }}>
-              Y: <strong style={{ color: '#f8fafc' }}>{Math.round(cursorWorldPos.y)}</strong>
+              Y: <strong ref={cursorYElRef} style={{ color: '#f8fafc' }}>0</strong>
             </span>
             <span style={{ color: '#818cf8', borderLeft: '1px solid rgba(255,255,255,0.1)', paddingLeft: 8 }}>
               {Math.round(zoom * 100)}%
@@ -1769,8 +2003,8 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
 
           <button
             onClick={() => {
-              setTeleportX(String(Math.round(cursorWorldPos.x)));
-              setTeleportY(String(Math.round(cursorWorldPos.y)));
+              setTeleportX(String(Math.round(cursorWorldPosRef.current.x)));
+              setTeleportY(String(Math.round(cursorWorldPosRef.current.y)));
               setIsTeleportOpen((prev) => !prev);
             }}
             title="Edit coordinates & teleport"
@@ -2134,6 +2368,88 @@ export default function CanvasBoard({ onBackToLanding, onOpenBlog }: CanvasBoard
                   </>
                 )}
               </button>
+            </div>
+
+            {/* Clear Canvas Control */}
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+                paddingTop: 8,
+                borderTop: '1px solid rgba(255,255,255,0.08)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', flexDirection: 'column' }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: theme === 'light' ? '#0f172a' : '#f8fafc' }}>
+                    Clear Canvas
+                  </span>
+                  <span style={{ fontSize: 10, color: '#94a3b8' }}>
+                    Remove all drawings &amp; oversized shapes
+                  </span>
+                </div>
+                {!isClearConfirmOpen && (
+                  <button
+                    onClick={() => setIsClearConfirmOpen(true)}
+                    title="Clear all elements from the canvas"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 5,
+                      padding: '6px 12px',
+                      borderRadius: 10,
+                      background: 'rgba(239, 68, 68, 0.14)',
+                      border: '1px solid rgba(239, 68, 68, 0.4)',
+                      color: '#f87171',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Trash2 style={{ width: 13, height: 13 }} />
+                    <span>Clear</span>
+                  </button>
+                )}
+              </div>
+              {isClearConfirmOpen && (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 6 }}>
+                  <button
+                    onClick={() => setIsClearConfirmOpen(false)}
+                    style={{
+                      padding: '5px 10px',
+                      borderRadius: 8,
+                      background: 'rgba(148, 163, 184, 0.15)',
+                      border: '1px solid rgba(148, 163, 184, 0.3)',
+                      color: '#cbd5e1',
+                      fontSize: 11,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={handleClearCanvas}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 4,
+                      padding: '5px 10px',
+                      borderRadius: 8,
+                      background: 'rgba(239, 68, 68, 0.85)',
+                      border: '1px solid rgba(248, 113, 113, 0.8)',
+                      color: '#ffffff',
+                      fontSize: 11,
+                      fontWeight: 600,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Trash2 style={{ width: 12, height: 12 }} />
+                    <span>Confirm Clear</span>
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}
